@@ -1,0 +1,325 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRole(role) {
+      return role in ['super_admin', 'network_engineer', 'field_technician', 'viewer'];
+    }
+
+    function isValidPortalId(portalId) {
+      return portalId in ['admin', 'client', 'billing', 'noc', 'field', 'reseller', 'tr069', 'iptv', 'cctv', 'hr'];
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidOptionalHttpsUrl(val) {
+      return val is string && val.size() <= 400 && (
+        val == '' || val.matches('^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/.*)?$')
+      );
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'mitendraprasaidrn@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isActiveOperator() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/operators/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/operators/$(request.auth.uid)).data.status == 'active'
+      );
+    }
+
+    // --- Validation Blueprints (Static — Zero DB Reads) ---
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt', 'grantedBy']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt', 'grantedBy']) &&
+        data.uid is string && data.uid == adminUid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.grantedAt is timestamp &&
+        data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128;
+    }
+
+    function isValidOperatorAccount(data, operatorId) {
+      return data.keys().hasAll(['id', 'uid', 'displayName', 'email', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'uid', 'displayName', 'email', 'role', 'status', 'department', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == operatorId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.uid is string && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.role is string && isValidRole(data.role) &&
+        data.status is string && data.status in ['active', 'suspended'] &&
+        (!('department' in data) || (data.department is string && data.department.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRolePolicy(data, roleId) {
+      return data.keys().hasAll([
+          'roleId', 'label', 'description',
+          'canConnectDevices', 'canConfigureVlans', 'canManageOnts',
+          'canEditSwitchPorts', 'canEditProfiles', 'canRunRawCli',
+          'canSaveFlash', 'canManageRoles', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'roleId', 'label', 'description',
+          'canConnectDevices', 'canConfigureVlans', 'canManageOnts',
+          'canEditSwitchPorts', 'canEditProfiles', 'canRunRawCli',
+          'canSaveFlash', 'canManageRoles', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.roleId is string && data.roleId == roleId && isValidRole(data.roleId) &&
+        data.label is string && data.label.size() >= 2 && data.label.size() <= 60 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.canConnectDevices is bool &&
+        data.canConfigureVlans is bool &&
+        data.canManageOnts is bool &&
+        data.canEditSwitchPorts is bool &&
+        data.canEditProfiles is bool &&
+        data.canRunRawCli is bool &&
+        data.canSaveFlash is bool &&
+        data.canManageRoles is bool &&
+        (roleId != 'super_admin' || data.canManageRoles == true) &&
+        data.updatedAt is timestamp &&
+        data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() <= 128;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'actorRole', 'deviceId', 'deviceName', 'action', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'actorRole', 'deviceId', 'deviceName', 'action', 'summary', 'createdAt'
+        ]) &&
+        data.actorUid is string && data.actorUid == request.auth.uid && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 120 &&
+        data.actorRole is string && isValidRole(data.actorRole) &&
+        data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 100 &&
+        data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 120 &&
+        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400 &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidPortalConfig(data, portalId) {
+      return data.keys().hasAll([
+          'portalId', 'enabled', 'brandName', 'tagline', 'heading', 'subtitle',
+          'buttonLabel', 'supportText', 'footerNote', 'logoUrl', 'bgImageUrl',
+          'primaryColor', 'accentColor', 'surfaceColor', 'themeMode', 'cardStyle',
+          'showGoogleAuth', 'showPasswordAuth', 'showPortalLinks', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'portalId', 'enabled', 'brandName', 'tagline', 'heading', 'subtitle',
+          'buttonLabel', 'supportText', 'footerNote', 'logoUrl', 'bgImageUrl',
+          'primaryColor', 'accentColor', 'surfaceColor', 'themeMode', 'cardStyle',
+          'showGoogleAuth', 'showPasswordAuth', 'showPortalLinks', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.portalId is string && data.portalId == portalId && isValidPortalId(data.portalId) &&
+        data.enabled is bool &&
+        data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 60 &&
+        data.tagline is string && data.tagline.size() <= 60 &&
+        data.heading is string && data.heading.size() >= 1 && data.heading.size() <= 80 &&
+        data.subtitle is string && data.subtitle.size() <= 220 &&
+        data.buttonLabel is string && data.buttonLabel.size() >= 1 && data.buttonLabel.size() <= 50 &&
+        data.supportText is string && data.supportText.size() <= 120 &&
+        data.footerNote is string && data.footerNote.size() <= 220 &&
+        isValidOptionalHttpsUrl(data.logoUrl) &&
+        isValidOptionalHttpsUrl(data.bgImageUrl) &&
+        isValidHexColor(data.primaryColor) &&
+        isValidHexColor(data.accentColor) &&
+        isValidHexColor(data.surfaceColor) &&
+        data.themeMode is string && data.themeMode in ['light', 'dark'] &&
+        data.cardStyle is string && data.cardStyle in ['minimal', 'centered-card', 'split'] &&
+        data.showGoogleAuth is bool &&
+        data.showPasswordAuth is bool &&
+        data.showPortalLinks is bool &&
+        data.updatedAt is timestamp &&
+        data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() <= 128;
+    }
+
+    function isValidAccessMatrix(data, matrixId) {
+      return data.keys().hasAll(['matrixId', 'payloadJson', 'updatedAt', 'updatedByUid']) &&
+        data.keys().hasOnly(['matrixId', 'payloadJson', 'updatedAt', 'updatedByUid']) &&
+        data.matrixId is string && data.matrixId == matrixId && matrixId in ['roles', 'users'] &&
+        data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 24000 &&
+        data.updatedAt is timestamp &&
+        data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() <= 128;
+    }
+
+    // --- Collection: /admins/{adminUid} ---
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isVerifiedUser() && isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming(), adminUid) &&
+        incoming().grantedAt == request.time &&
+        incoming().grantedBy == request.auth.uid &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(adminUid) && adminUid != request.auth.uid && isAdmin();
+    }
+
+    // --- Collection: /operators/{operatorId} (PII Isolated) ---
+    match /operators/{operatorId} {
+      allow get: if isVerifiedUser() && isValidId(operatorId) && (
+        existing().uid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        existing().uid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(operatorId) &&
+        isValidOperatorAccount(incoming(), operatorId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (
+            // Non-admin self-registration strictly locked to read-only viewer role
+            operatorId == request.auth.uid &&
+            incoming().uid == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().role == 'viewer' &&
+            incoming().status == 'active'
+          ) || isAdmin()
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(operatorId) &&
+        isValidOperatorAccount(incoming(), operatorId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Tier 2: Operator can only update own displayName and department (never role/status)
+          (existing().uid == request.auth.uid &&
+            incoming().uid == existing().uid &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().email == existing().email &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'department', 'updatedAt'])) ||
+          // Tier 1: Super Admin can manage operator role, status, and metadata
+          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'status', 'department', 'uid', 'updatedAt']) && isAdmin())
+        );
+      allow delete: if isVerifiedUser() && isValidId(operatorId) && isAdmin();
+    }
+
+    // --- Collection: /role_policies/{roleId} ---
+    match /role_policies/{roleId} {
+      allow get: if isVerifiedUser() && isValidId(roleId) && isActiveOperator();
+      allow list: if isVerifiedUser() && isActiveOperator();
+      allow create: if isVerifiedUser() &&
+        isValidId(roleId) &&
+        isValidRolePolicy(incoming(), roleId) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(roleId) &&
+        isValidRolePolicy(incoming(), roleId) &&
+        incoming().roleId == existing().roleId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'label', 'description',
+          'canConnectDevices', 'canConfigureVlans', 'canManageOnts',
+          'canEditSwitchPorts', 'canEditProfiles', 'canRunRawCli',
+          'canSaveFlash', 'canManageRoles', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isAdmin();
+      allow delete: if false;
+    }
+
+    // --- Collection: /audit_logs/{logId} (Immutable Append-Only) ---
+    match /audit_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (
+        existing().actorUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        existing().actorUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidAuditLog(incoming()) &&
+        isActiveOperator();
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // --- Collection: /portal_configs/{portalId} (Public Login Branding, Admin-Only Write) ---
+    match /portal_configs/{portalId} {
+      allow get: if isValidId(portalId) && isValidPortalId(portalId);
+      allow list: if resource.data.portalId in ['admin', 'client', 'billing', 'noc', 'field', 'reseller', 'tr069', 'iptv', 'cctv', 'hr'];
+      allow create: if isVerifiedUser() &&
+        isValidId(portalId) &&
+        isValidPortalId(portalId) &&
+        isValidPortalConfig(incoming(), portalId) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(portalId) &&
+        isValidPortalId(portalId) &&
+        isValidPortalConfig(incoming(), portalId) &&
+        incoming().portalId == existing().portalId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'enabled', 'brandName', 'tagline', 'heading', 'subtitle',
+          'buttonLabel', 'supportText', 'footerNote', 'logoUrl', 'bgImageUrl',
+          'primaryColor', 'accentColor', 'surfaceColor', 'themeMode', 'cardStyle',
+          'showGoogleAuth', 'showPasswordAuth', 'showPortalLinks', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(portalId) && isValidPortalId(portalId) && isAdmin();
+    }
+
+    // --- Collection: /access_matrices/{matrixId} (Read by Active Operators, Admin-Only Write) ---
+    match /access_matrices/{matrixId} {
+      allow get: if isVerifiedUser() && isValidId(matrixId) && matrixId in ['roles', 'users'] && isActiveOperator();
+      allow list: if isVerifiedUser() && resource.data.matrixId in ['roles', 'users'] && isActiveOperator();
+      allow create: if isVerifiedUser() &&
+        isValidId(matrixId) &&
+        matrixId in ['roles', 'users'] &&
+        isValidAccessMatrix(incoming(), matrixId) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(matrixId) &&
+        matrixId in ['roles', 'users'] &&
+        isValidAccessMatrix(incoming(), matrixId) &&
+        incoming().matrixId == existing().matrixId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['payloadJson', 'updatedAt', 'updatedByUid']) &&
+        isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(matrixId) && matrixId in ['roles', 'users'] && isAdmin();
+    }
+  }
+}

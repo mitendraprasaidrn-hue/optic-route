@@ -1,0 +1,6 @@
+{
+  "name": "OptiRoute Console",
+  "description": "Web-based GUI and CLI management console for Huawei OLT and VRP switches.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
